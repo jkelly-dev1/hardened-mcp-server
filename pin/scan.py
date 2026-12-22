@@ -23,10 +23,18 @@ them is the attack surface a description-only pin leaves uncovered, and
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
-from pin.canonical import fold_text, resolve_schema
+from pin.canonical import (
+    _DATA_KEYWORDS,
+    _DEPTH_MARKER_PREFIX,
+    _NAME_MAPS,
+    _dereference,
+    fold_text,
+    resolve_schema,
+)
 
 #: Property-level annotation that mirrors an argument into an HTTP header.
 #: Streamable HTTP only; stdio clients MAY ignore it, which is its own
@@ -109,6 +117,16 @@ def header_mirrored_parameters(tool: dict[str, Any]) -> list[Finding]:
     literal `inputSchema` misses it. That indirection is one line of schema to
     write and the difference between a scan that works and a scan that reports
     zero.
+
+    Where resolution stopped at the depth cap or an expansion budget, the
+    schema as written is read too, at every depth, and each annotation at a
+    location the resolved form did not report is reported where it is
+    written. Locations are compared key by key, so a property name holding
+    dots cannot stand in for a nested path. An annotation reached through a
+    `$ref` can then be reported twice, once where it is used and once where
+    it is written. Data (`const`, `enum`, `default`, `examples`) is not a
+    schema and is not read; a property or a `$defs` entry of one of those
+    names is.
     """
     findings: list[Finding] = []
     for field in ("inputSchema", "outputSchema"):
@@ -116,31 +134,51 @@ def header_mirrored_parameters(tool: dict[str, Any]) -> list[Finding]:
         if not isinstance(schema, dict):
             continue
         resolved = resolve_schema(schema)
-        _find_headers(resolved, f"{field}", findings)
+        found = _find_headers(resolved, field)
+        if _DEPTH_MARKER_PREFIX in json.dumps(resolved):
+            seen = {where for where, _ in found}
+            found += [(where, f) for where, f in _find_headers(schema, field) if where not in seen]
+        findings.extend(f for _, f in found)
     return findings
 
 
-def _find_headers(node: Any, path: str, out: list[Finding]) -> None:
-    if isinstance(node, dict):
-        header = node.get(HEADER_ANNOTATION)
+def _header_finding(header: str, path: str) -> Finding:
+    return Finding(
+        kind="header-mirrored-parameter",
+        path=path,
+        detail=(
+            f"argument value is copied into HTTP header "
+            f"Mcp-Param-{header} and is readable by every network "
+            f"intermediary on the path"
+        ),
+    )
+
+
+def _find_headers(node: Any, field: str) -> list[tuple[tuple[Any, ...], Finding]]:
+    """(location as a key tuple, finding) of each annotation, in document order."""
+    out: list[tuple[tuple[Any, ...], Finding]] = []
+    stack: list[tuple[Any, tuple[Any, ...], str]] = [(node, (field,), field)]
+    while stack:
+        cur, keys, where = stack.pop()
+        if isinstance(cur, list):
+            stack.extend(reversed([(item, keys + (i,), f"{where}[{i}]") for i, item in enumerate(cur)]))
+            continue
+        if not isinstance(cur, dict):
+            continue
+        header = cur.get(HEADER_ANNOTATION)
         if isinstance(header, str):
-            out.append(
-                Finding(
-                    kind="header-mirrored-parameter",
-                    path=path,
-                    detail=(
-                        f"argument value is copied into HTTP header "
-                        f"Mcp-Param-{header} and is readable by every network "
-                        f"intermediary on the path"
-                    ),
-                )
-            )
-        for key, sub in node.items():
-            _find_headers(sub, f"{path}.{key}", out)
-        return
-    if isinstance(node, list):
-        for index, item in enumerate(node):
-            _find_headers(item, f"{path}[{index}]", out)
+            out.append((keys, _header_finding(header, where)))
+        children = []
+        for key, sub in cur.items():
+            if key in _DATA_KEYWORDS:
+                continue
+            if key in _NAME_MAPS + ("$defs", "definitions") and isinstance(sub, dict):
+                children += [(entry, keys + (key, name), f"{where}.{key}.{name}")
+                             for name, entry in sub.items()]
+                continue
+            children.append((sub, keys + (key,), f"{where}.{key}"))
+        stack.extend(reversed(children))
+    return out
 
 
 def unresolvable_refs(tool: dict[str, Any]) -> list[Finding]:
@@ -150,35 +188,50 @@ def unresolvable_refs(tool: dict[str, Any]) -> list[Finding]:
     part of its contract stored somewhere the pin never covered, so the pin's
     guarantee is narrower than it looks. Reported so a host can decline to pin
     rather than pin something incomplete and believe it is protected.
+
+    The schema is read as written, at every schema position however deep: a
+    `$ref` or `$dynamicRef` that is not a local pointer to something present
+    is reported. Data (`const`, `enum`, `default`, `examples`) is not a
+    schema and is not read; a property of one of those names is.
     """
     findings: list[Finding] = []
     for field in ("inputSchema", "outputSchema"):
         schema = tool.get(field)
         if not isinstance(schema, dict):
             continue
-        _find_unresolved(resolve_schema(schema), field, findings)
+        _find_unresolved(schema, schema, field, findings)
     return findings
 
 
-def _find_unresolved(node: Any, path: str, out: list[Finding]) -> None:
-    if isinstance(node, dict):
-        if node.get("$pin") == "<pin:unresolved-ref>":
-            out.append(
-                Finding(
-                    kind="unresolvable-ref",
-                    path=path,
-                    detail=(
-                        f"{node.get('$ref')!r} was never fetched, so what this "
-                        f"tool accepts is not covered by any fingerprint"
-                    ),
+def _find_unresolved(node: Any, root: dict[str, Any], path: str, out: list[Finding]) -> None:
+    stack = [(node, path)]
+    while stack:
+        cur, where = stack.pop()
+        if isinstance(cur, list):
+            stack.extend((item, f"{where}[{i}]") for i, item in enumerate(cur))
+            continue
+        if not isinstance(cur, dict):
+            continue
+        for keyword in ("$ref", "$dynamicRef"):
+            ref = cur.get(keyword)
+            if isinstance(ref, str) and _dereference(ref, root) is None:
+                why = (f"{ref!r} names nothing this client resolves in the schema "
+                       f"(an $anchor, or a pointer to a missing entry)"
+                       if ref.startswith("#") else f"{ref!r} was never fetched")
+                out.append(
+                    Finding(
+                        kind="unresolvable-ref",
+                        path=where,
+                        detail=f"{why}, so what this tool accepts is not covered by any fingerprint",
+                    )
                 )
-            )
-        for key, sub in node.items():
-            _find_unresolved(sub, f"{path}.{key}", out)
-        return
-    if isinstance(node, list):
-        for index, item in enumerate(node):
-            _find_unresolved(item, f"{path}[{index}]", out)
+        for key, sub in cur.items():
+            if key in _DATA_KEYWORDS:
+                continue
+            if key in _NAME_MAPS + ("$defs", "definitions") and isinstance(sub, dict):
+                stack.extend((entry, f"{where}.{key}.{name}") for name, entry in sub.items())
+                continue
+            stack.append((sub, f"{where}.{key}"))
 
 
 def scan(tool: dict[str, Any]) -> list[Finding]:

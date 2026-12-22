@@ -145,6 +145,16 @@ Structural and semantic normalization are free. Sorting keys and resolving
 `wire/raw` and `wire/semantic` both detect 7 of 8; false alarms drop from 3 to
 1. There is no reason not to take both.
 
+Upgrading changes some fingerprints once. The `semantic` levels keep a `$ref`'s
+siblings beside its target as an `allOf`; hash a `$defs` entry that only other
+unused entries refer to; follow a `$ref` under a property named like a keyword
+(`enum`, `const`, `default`, `examples`); count one depth step per property
+level; digest the whole schema past the depth cap; and stop expanding a
+schema whose references copy more than 200,000 nodes. An approved definition
+with any of those shapes, or nested 32 or more property levels deep, reads as
+changed after an upgrade; re-approve those tools. The grid's definitions have
+none of them.
+
 Text folding is a trade, and the exchange rate is exactly one-for-one. Comparing
 `wire/semantic` to `wire/semantic_folded`:
 
@@ -507,7 +517,7 @@ and exits 1 on a fresh clone with nothing to score.
 
 ```sh
 python -m pin.gate           # 9 checks, offline, no dependencies
-pytest -q -rs                # 137 tests; protocol tests skip without the SDK
+pytest -q -rs                # 176 tests; protocol tests skip without the SDK
 python scripts/run_demo.py   # all three legs; --matrix for the offline one
 ```
 

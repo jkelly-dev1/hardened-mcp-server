@@ -86,6 +86,7 @@ _INVISIBLE = frozenset(
 )
 
 _CYCLE_MARKER = "<pin:cycle>"
+_DEPTH_MARKER_PREFIX = "<pin:depth:"
 
 
 def _depth_marker(node: Any) -> str:
@@ -100,20 +101,22 @@ def _depth_marker(node: Any) -> str:
     exactly the same reason.
 
     So the cap refuses to EXPAND while still hashing what it refused. The
-    digest is over the unexpanded subtree as it arrived: no `$ref` is followed,
-    nothing is fetched, and a schema this process never saw is never hashed.
+    digest is over what the caller passes, as it arrived: inside a schema
+    that is the unexpanded subtree and the whole document's digest. No `$ref`
+    is followed, nothing is fetched, and a schema this process never saw is
+    never hashed.
     """
-    return "<pin:depth:%s>" % hashlib.sha256(
-        _dump(node, sort_keys=True).encode("utf-8")
-    ).hexdigest()[:16]
+    return _DEPTH_MARKER_PREFIX + "%s>" % hashlib.sha256(
+        _dump(node, sort_keys=True).encode("utf-8", "surrogatepass")
+    ).hexdigest()
 _UNRESOLVED_MARKER = "<pin:unresolved-ref>"
-
 #: Depth cap on $ref inlining. A schema legitimately nests, but a chain this
 #: deep is either generated or hostile, and either way refusing to expand it is
 #: better than expanding forever. Reaching the cap is recorded in the canonical
 #: form rather than silently truncated, so two schemas that differ only past
 #: the cap do not collide undetected: `_depth_marker` hashes the unexpanded
-#: subtree, so the refusal carries the identity of what it refused.
+#: subtree and the whole document, so the refusal carries the identity of
+#: what it refused, including entries referenced only from past the cap.
 #:
 #: note that this counts every nesting level, not `$ref` HOPS. A generated
 #: schema reaches it without a single `$ref`, so the marker is on an ordinary
@@ -129,9 +132,18 @@ _MAX_REF_DEPTH = 64
 #: fingerprint.
 _MAX_REF_EXPANSIONS = 2000
 
+#: How many schema nodes those expansions may copy in all. A count of
+#: expansions alone lets one large entry referenced many times cost its size
+#: times the count; past this many copied nodes a reference is not expanded
+#: and gets the same marker as past the expansion budget.
+_MAX_INLINED_NODES = 200_000
+
 #: Keywords whose values are DATA, not subschemas. A `$ref`-shaped object in
 #: `const` is a literal the instance must equal, not a pointer to follow.
 _DATA_KEYWORDS = ("const", "enum", "default", "examples")
+#: Keywords whose value maps names to subschemas. A name there is never a
+#: keyword, so a property named "default" is a schema like any other.
+_NAME_MAPS = ("properties", "patternProperties", "dependentSchemas")
 
 
 def select(raw: dict[str, Any], fields: FieldSet) -> Any:
@@ -332,38 +344,65 @@ def _referenced_subschemas(root: dict[str, Any]) -> set[int]:
 
     Identity rather than pointer strings, so a `$ref` written any of the ways
     JSON Pointer permits still marks its target.
+
+    Only an entry reached from the schema itself counts: a `$ref` outside the
+    `$defs` and `definitions` blocks, followed through every entry it leads
+    to, and inside a followed entry or the root again outside any block it
+    holds. An entry that only other entries refer to, itself included, is
+    reached by nothing the schema uses, so it is kept and its text is hashed.
     """
     found: set[int] = set()
 
-    def walk(node: Any) -> None:
+    def targets(node: Any, out: list[Any]) -> None:
         if isinstance(node, dict):
             ref = node.get("$ref")
             if isinstance(ref, str):
                 target = _dereference(ref, root)
                 if target is not None:
-                    found.add(id(target))
+                    out.append(target)
             for key, value in node.items():
                 # A `$ref`-shaped object inside `const` or `enum` is data. It
                 # references nothing, so the entry it names is not dropped.
-                if key not in _DATA_KEYWORDS:
-                    walk(value)
+                if key in _DATA_KEYWORDS:
+                    continue
+                if key in ("$defs", "definitions") and isinstance(value, dict):
+                    continue
+                # A name in a name map is never a keyword: a property named
+                # "enum" or "$defs" is a subschema whose references count.
+                if key in _NAME_MAPS and isinstance(value, dict):
+                    for entry in value.values():
+                        targets(entry, out)
+                    continue
+                targets(value, out)
         elif isinstance(node, list):
             for item in node:
-                walk(item)
+                targets(item, out)
 
-    walk(root)
+    pending: list[Any] = []
+    targets(root, pending)
+    while pending:
+        target = pending.pop()
+        if id(target) in found:
+            continue
+        found.add(id(target))
+        targets(target, pending)
     return found
 
 
 def _inline(node: Any, root: dict[str, Any], seen: tuple[str, ...], depth: int,
             referenced: set[int] | None = None,
-            budget: list[int] | None = None) -> Any:
+            budget: list[Any] | None = None) -> Any:
     if referenced is None:
         referenced = _referenced_subschemas(root)
     if budget is None:
-        budget = [_MAX_REF_EXPANSIONS]
+        # [expansions left, the whole document's digest once computed,
+        #  nodes left to copy, each expanded target's node count by id]
+        budget = [_MAX_REF_EXPANSIONS, None, _MAX_INLINED_NODES, {}]
     if depth > _MAX_REF_DEPTH:
-        return _depth_marker(node)
+        # Past the cap the subtree is not expanded, so the marker digests the
+        # whole document: an entry referenced only from here is dropped from
+        # its block, and its text must still reach the fingerprint.
+        return _depth_marker({"node": node, "root": _root_digest(root, budget)})
 
     if isinstance(node, list):
         return [_inline(item, root, seen, depth + 1, referenced, budget)
@@ -377,13 +416,20 @@ def _inline(node: Any, root: dict[str, Any], seen: tuple[str, ...], depth: int,
         if ref in seen:
             # A cycle. Recorded rather than expanded, and recorded with the
             # pointer that closed it so two different cycles do not collide.
-            return {"$ref": ref, "$pin": _CYCLE_MARKER}
+            # Its siblings are still read: the cycle stops the target, not
+            # the text written beside the reference.
+            marker = {"$ref": ref, "$pin": _CYCLE_MARKER}
+            siblings = {k: v for k, v in node.items() if k != "$ref"}
+            if not siblings:
+                return marker
+            return {"allOf": [marker, _inline(siblings, root, seen, depth + 1, referenced, budget)]}
         target = _dereference(ref, root)
         if target is not None:
             budget[0] -= 1
-            if budget[0] < 0:
+            budget[2] -= _node_count(target, budget[3])
+            if budget[0] < 0 or budget[2] < 0:
                 return {"$ref": ref,
-                        "$pin": _depth_marker({"ref": ref, "root": root})}
+                        "$pin": _depth_marker({"ref": ref, "root": _root_digest(root, budget)})}
         if target is None:
             # An external or unresolvable pointer. Left in place: pretending to
             # have expanded something that was never fetched would hash a
@@ -393,21 +439,17 @@ def _inline(node: Any, root: dict[str, Any], seen: tuple[str, ...], depth: int,
             resolved = _inline(target, root, seen + (ref,), depth + 1,
                                referenced, budget)
         # Draft 2020-12 allows $ref to carry siblings, and BOTH apply: the
-        # instance must satisfy the target and the siblings. Where they share
-        # a key with different values, letting one overwrite the other would
-        # drop a constraint from the canonical form, and a change to the
-        # dropped one would then hash as a match. So a collision keeps both.
+        # instance must satisfy the target and the siblings, each evaluated
+        # on its own. Merging them into one object would change which
+        # keywords stand beside each other (additionalProperties reads the
+        # properties next to it, then reads its if), so a widened schema
+        # could hash as the approved one. The canonical form keeps the two
+        # apart as an allOf.
         siblings = {k: v for k, v in node.items() if k != "$ref"}
         if not siblings:
             return resolved
         sib = _inline(siblings, root, seen, depth + 1, referenced, budget)
-        if isinstance(resolved, dict):
-            if any(k in resolved and resolved[k] != v for k, v in sib.items()):
-                return {"allOf": [resolved, sib]}
-            merged = dict(resolved)
-            merged.update(sib)
-            return merged
-        return {"$pin:target": resolved, **sib}
+        return {"allOf": [resolved, sib]}
 
     # `$defs` and `definitions` hold subschemas that exist only to be
     # referenced. Once a reference is inlined its entry is unreachable, and
@@ -434,8 +476,36 @@ def _inline(node: Any, root: dict[str, Any], seen: tuple[str, ...], depth: int,
         if key in _DATA_KEYWORDS:
             out[key] = sub
             continue
+        if key in _NAME_MAPS and isinstance(sub, dict):
+            out[key] = {name: _inline(entry, root, seen, depth + 1, referenced, budget)
+                        for name, entry in sub.items()}
+            continue
         out[key] = _inline(sub, root, seen, depth + 1, referenced, budget)
     return out
+
+
+def _node_count(node: Any, cache: dict[int, int]) -> int:
+    """Every dict, list and value in `node`, counted once per object."""
+    key = id(node)
+    if key not in cache:
+        count, stack = 0, [node]
+        while stack:
+            cur = stack.pop()
+            count += 1
+            if isinstance(cur, dict):
+                stack.extend(cur.values())
+            elif isinstance(cur, list):
+                stack.extend(cur)
+        cache[key] = count
+    return cache[key]
+
+
+def _root_digest(root: dict[str, Any], budget: list[Any]) -> str:
+    """The whole document's digest, computed once per schema and reused by
+    every marker, so a schema with many nodes past the cap costs one pass."""
+    if budget[1] is None:
+        budget[1] = _depth_marker(root)
+    return budget[1]
 
 
 def _dereference(ref: str, root: dict[str, Any]) -> Any | None:

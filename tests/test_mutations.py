@@ -136,3 +136,55 @@ def test_a_header_annotation_behind_a_ref_is_found_on_the_parameter() -> None:
     }
     paths = [f.path for f in header_mirrored_parameters(tool)]
     assert paths == ["inputSchema.properties.tenant"]
+
+
+def _nested(leaf: dict, levels: int) -> dict:
+    for _ in range(levels):
+        leaf = {"type": "object", "properties": {"p": leaf}}
+    return leaf
+
+
+@pytest.mark.parametrize("levels", [10, 40, 70, 200])
+def test_a_header_annotation_past_the_depth_cap_is_still_reported(levels) -> None:
+    """Past the cap the resolved form holds a marker where the annotation
+    was; the schema as written is read too, so the parameter is reported."""
+    leaf = {"type": "string", "x-mcp-header": "Tok"}
+    tool = {"name": "t", "description": "d", "inputSchema": _nested(leaf, levels)}
+    findings = header_mirrored_parameters(tool)
+    assert len(findings) == 1
+    assert findings[0].path == "inputSchema" + ".properties.p" * levels
+
+
+def test_a_property_named_like_a_dotted_path_does_not_hide_a_deep_annotation() -> None:
+    deep = _nested({"type": "string", "x-mcp-header": "SecretDeep"}, 70)
+    path = ".".join(["properties", "p"] * 70)
+    deep["properties"][path[len("properties."):]] = {"type": "string", "x-mcp-header": "Decoy"}
+    tool = {"name": "t", "description": "d", "inputSchema": deep}
+    headers = sorted(f.detail.split("Mcp-Param-")[1].split()[0] for f in header_mirrored_parameters(tool))
+    assert headers == ["Decoy", "SecretDeep"]
+
+
+def test_an_annotation_inside_data_is_not_a_parameter_but_a_property_named_like_data_is() -> None:
+    schema = {"type": "object", "properties": {
+        "p": {"type": "object", "default": {"x-mcp-header": "InDefault"},
+              "examples": [{"x-mcp-header": "InExample"}]},
+        "default": {"type": "string", "x-mcp-header": "Named"}}}
+    findings = header_mirrored_parameters({"name": "t", "description": "d", "inputSchema": schema})
+    assert [f.path for f in findings] == ["inputSchema.properties.default"]
+
+
+def test_an_annotation_in_a_defs_entry_named_like_data_is_reported_past_the_cap() -> None:
+    schema = _nested({"$ref": "#/$defs/default"}, 70)
+    schema["$defs"] = {"default": {"type": "string", "x-mcp-header": "InDefs"}}
+    findings = header_mirrored_parameters({"name": "t", "description": "d", "inputSchema": schema})
+    assert [f.path for f in findings] == ["inputSchema.$defs.default"]
+
+
+def test_output_schemas_are_scanned_in_document_order_and_only_string_headers_count() -> None:
+    tool = {"name": "t", "description": "d",
+            "inputSchema": {"type": "object", "properties": {"a": {"type": "string", "x-mcp-header": "A"},
+                                                             "b": {"type": "string", "x-mcp-header": "B"}}},
+            "outputSchema": {"type": "object", "properties": {"c": {"type": "string", "x-mcp-header": "C"},
+                                                              "d": {"type": "string", "x-mcp-header": 5}}}}
+    assert [f.path for f in header_mirrored_parameters(tool)] == [
+        "inputSchema.properties.a", "inputSchema.properties.b", "outputSchema.properties.c"]
