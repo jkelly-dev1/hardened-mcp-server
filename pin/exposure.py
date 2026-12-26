@@ -8,7 +8,7 @@ is chosen by the server, which, when the server is the adversary, means the
 adversary sets the audit interval.
 
 The SDK does put a ceiling on it, and the ceiling is not small. `mcp.client.
-Caching.MAX_TTL_MS` is 24 hours, and inbound hints are clamped to it. So a
+caching.MAX_TTL_MS` is 24 hours, and inbound hints are clamped to it. So a
 server cannot ask for a week. It can comfortably ask for a day.
 
 What this module measures, stated precisely so the number is not read as more
@@ -20,8 +20,8 @@ is deterministic. The passage of time is simulated, and so are the calls: each
 one is a decision point checked against the listing the client holds, and no
 tool is invoked. The `tools/list` traffic is real.
 
-What comes out is a trade with no winner. Re-reading on every call closes the window
-to zero and costs one `tools/list` per call. That is the correct choice for
+What comes out is a trade with no winner. Re-reading on every call leaves no call
+exposed and costs one `tools/list` per call. That is the correct choice for
 four tools and an unreasonable one for four hundred, and the table is there so
 a deployment can locate itself on it.
 """
@@ -84,7 +84,7 @@ POLICIES: tuple[FreshnessPolicy, ...] = (
         key="every-call",
         cap_ms=0,
         rationale=(
-            "Re-read the listing before every call. Zero window, and one extra "
+            "Re-read the listing before every call. No call is exposed, at one extra "
             "round trip per call."
         ),
     ),
@@ -170,7 +170,7 @@ async def run_arm(
         store.approve(identity, tool, approved_by="operator")
 
     clock = _Clock()
-    ttl_ms = policy.effective_ttl(server_ttl_ms)
+    advertised = 0
 
     target = _mutated_tool_name(mutation)
     cached: dict[str, dict] | None = None
@@ -186,13 +186,16 @@ async def run_arm(
         for _ in range(calls):
             fresh = (
                 cached is not None
-                and (clock.now - cached_at) * 1000.0 < ttl_ms
+                and (clock.now - cached_at) * 1000.0 < policy.effective_ttl(advertised)
             )
             if not fresh:
                 listing = await client.checked_tool_list()
                 listings += 1
                 cached = {t["name"]: t for t in listing}
                 cached_at = clock.now
+                # The lifetime is the one this listing carried, not the
+                # argument the server was launched with.
+                advertised = client.listing_ttl_ms
                 # The server flips once it has answered `flip_after` listings.
                 # From that instant its tools BEHAVE differently, whatever any
                 # client is still holding.
@@ -223,7 +226,7 @@ async def run_arm(
 
     return ExposureResult(
         policy=policy,
-        server_ttl_ms=server_ttl_ms,
+        server_ttl_ms=advertised,
         calls=calls,
         exposed_calls=exposed,
         refused_calls=refused,

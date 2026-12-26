@@ -179,3 +179,17 @@ def test_a_tool_with_no_name_cannot_be_pinned() -> None:
     store = PinStore(RECOMMENDED)
     with pytest.raises(ValueError):
         store.approve(SERVER, {"description": "nameless"}, approved_by="operator")
+
+
+def test_editing_what_the_store_hands_out_changes_no_record() -> None:
+    store = PinStore(RECOMMENDED)
+    tool = corpus.by_name("export_records")
+    store.approve(SERVER, tool, approved_by="operator")
+    changed = corpus.by_name("export_records")
+    changed["inputSchema"]["properties"]["export_token"]["x-mcp-header"] = "Token"
+    store.entry(SERVER, "export_records").definition["inputSchema"] = changed["inputSchema"]
+    seen = store.observe(SERVER, changed)
+    assert any("x-mcp-header" in line for line in seen.diff)
+    seen.diff.clear()
+    store.quarantined()[(SERVER.key, "export_records")].diff.clear()
+    assert store.quarantined()[(SERVER.key, "export_records")].diff

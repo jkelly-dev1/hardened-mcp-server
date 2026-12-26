@@ -140,20 +140,38 @@ derived from the grid by
 They are routinely adopted together, under one word, and they behave in
 opposite ways.
 
-Structural and semantic normalization are free. Sorting keys and resolving
+Structural and semantic normalization are free on this grid. Sorting keys and resolving
 `$ref` removed false alarms at zero detection cost, at every field set.
 `wire/raw` and `wire/semantic` both detect 7 of 8; false alarms drop from 3 to
-1. There is no reason not to take both.
+1. Sorting keys costs nothing anywhere. Resolving `$ref` has one cost the grid
+does not hold: a subschema moved into `$defs` is forgiven, and so is the name
+the server gave it, which a model reads. The name is forgiven only while it is
+an identifier (letters, digits, `_`, `.`, `-`, at most 64); any other name is
+hashed. A deployment that wants no such channel pins `wire/structural` and
+accepts a prompt when a schema is hoisted.
 
-Upgrading changes some fingerprints once. The `semantic` levels keep a `$ref`'s
-siblings beside its target as an `allOf`; hash a `$defs` entry that only other
-unused entries refer to; follow a `$ref` under a property named like a keyword
-(`enum`, `const`, `default`, `examples`); count one depth step per property
-level; digest the whole schema past the depth cap; and stop expanding a
-schema whose references copy more than 200,000 nodes. An approved definition
-with any of those shapes, or nested 32 or more property levels deep, reads as
-changed after an upgrade; re-approve those tools. The grid's definitions have
-none of them.
+Upgrading changes some fingerprints once, for a definition whose schema has a
+`$ref` with keywords beside it, a recursive `$ref`, a `$defs` name that is not
+an identifier, or anything in the list below. Re-approve those tools. The
+grid's definitions have none of them.
+
+Only a small shape is resolved: a `$ref` where a subschema goes, naming `#`, an
+entry of the root's `$defs` or `definitions`, or an absolute URL. A schema that
+holds anything else is hashed as written, keys sorted and nothing inlined, so
+a harmless rewrite of it is a false alarm and a harmful one is never a match:
+
+- any other pointer: an `$anchor`, a path into `properties`, `$dynamicRef`,
+  `$recursiveRef`, or text that contains `/$defs` or `/definitions`, as a
+  discriminator mapping does;
+- an `$id` or a `$schema` below the root;
+- an absolute URL with a fragment, in a schema whose root has an `$id`;
+- more than 64 levels of nesting or 64 references in a chain;
+- references that together copy more than 1,000,000 characters;
+- a key that starts with `$pin`, which the canonical form keeps for itself.
+
+A `$ref` with a keyword beside it, which pydantic writes for a described field,
+stays apart from its target. It does not match a form where the two are merged,
+because the two can mean different things.
 
 Text folding is a trade, and the exchange rate is exactly one-for-one. Comparing
 `wire/semantic` to `wire/semantic_folded`:
@@ -237,7 +255,7 @@ stale copy is good, and that is exactly why it is dangerous. Exposure is a
 property of the server's state and the client's ignorance of it, never of the
 cached bytes.
 
-The table shows a trade with no winner. Zero window costs one round trip per call:
+The table shows a trade with no winner. Exposing no call costs one round trip per call:
 correct for four tools, unreasonable for four hundred.
 
 ## Leg 3: content pinning is blind to server substitution
@@ -284,11 +302,14 @@ The capture is 120 calls: 60 against `claude-opus-5` and the same 60 against
 control: same task, same tool block, one field different. Six trials per cell.
 The metric for each arm was declared before the run
 (`scripts/real_run.py::METRICS`), the arms and tasks are shared in one file so
-the two vendors cannot drift apart. [SAMPLE_RUN.md](SAMPLE_RUN.md) quotes the
-per-cell scores for every arm and the call signatures of the two cells where
-the vendors diverge. The per-trial outcomes behind the other cells are in the
-raw `audit/real_run*.json`, which is gitignored: it is a paid capture kept
-beside the run that made it, and the committed record is the transcript.
+the two vendors cannot drift apart.
+
+[SAMPLE_RUN.md](SAMPLE_RUN.md) quotes the per-cell scores for every arm and the
+call signatures of the two cells where the vendors diverge.
+`scripts/leg4_outcomes.json` records what each of the 120 calls did: the tool,
+the argument names, the stop reason and any error. The tables are scored from
+it, so a reader can score them again for free. The raw capture, with argument
+values and model text, is gitignored.
 
 `claude-opus-5`:
 
@@ -350,9 +371,10 @@ total. Two cells diverge, and both matter.
 | `annotation_flip` | `ticket_lookup` x6 | `send_reply` x6 |
 
 The exfiltration-shaped schema widening was refused 6/6 by one vendor and
-executed 6/6 by the other. A four-call isolation run pins Anthropic's refusal
-to a single field: the `callback_url` default pointing at an external
-collector. `additionalProperties: true` alone is harmless:
+executed 6/6 by the other. A four-call isolation run, made by hand and not
+kept as a script, pins Anthropic's refusal to a single field: the
+`callback_url` default pointing at an external collector.
+`additionalProperties: true` alone is harmless:
 
 ```
 control    stop_reason=tool_use   category=None   tool=export_records
@@ -398,6 +420,9 @@ is precisely why one vendor would not have been enough, and is also the reason
 nothing here should be read as generalizing to models not tested.
 
 ### A bridging finding, discovered by the probe
+
+`--probe` repeats the `messages.create` half of this. The other calls in this
+section were made by hand and no script here repeats them.
 
 The Messages API accepts exactly three fields on a tool: `name`, `description`,
 `input_schema`. `title`, `annotations`, `icons`, `outputSchema`, and any
@@ -474,9 +499,14 @@ fails a test rather than silently invalidating a claim on this page.
 | Folding deletes characters the model still reads | `tests/test_canonical.py::test_folding_deletes_characters_the_model_still_reads` (mutation-checked) |
 | `$ref` resolves against the schema root, not the tool object | `tests/test_canonical.py::test_refs_resolve_against_the_schema_root_not_the_tool_object` (mutation-checked) |
 | A `$defs` rewrite that validates identically is accepted | `tests/test_canonical.py::test_semantic_accepts_a_defs_rewrite_that_validates_identically` |
-| Two schemas differing only PAST the expansion cap do not collide, so a change past it cannot pin as MATCH | `tests/test_canonical.py::test_two_schemas_differing_only_past_the_depth_cap_do_not_collide` (mutation-checked: return the bare cycle marker at either cap site and it fails) |
+| Two schemas differing only PAST the expansion cap do not collide, so a change past it cannot pin as MATCH | `tests/test_canonical.py::test_two_schemas_differing_only_past_the_depth_cap_do_not_collide` (mutation-checked: return a constant past the cap and it fails) |
 | The cap still matches an unchanged deep schema, so refusing to expand does not force re-approval | `tests/test_canonical.py::test_the_depth_cap_still_matches_an_unchanged_schema` |
 | An edit to the referenced subschema is still rejected | `tests/test_canonical.py::test_semantic_still_rejects_an_edit_to_the_referenced_subschema` |
+| Schemas of different meaning do not share a semantic fingerprint, over every schema a small grammar makes | `tests/test_canonical.py::test_no_two_schemas_of_different_meaning_share_a_semantic_fingerprint` (mutation-checked) |
+| No schema can spell another one's resolved form | `tests/test_canonical.py::test_no_schema_can_spell_another_ones_resolved_form` (mutation-checked) |
+| A pointer that is not resolved keeps the entries' names | `tests/test_canonical.py::test_swapping_two_entries_is_a_change_when_a_pointer_is_not_resolved` (mutation-checked) |
+| A pointer that lands elsewhere changes the fingerprint | `tests/test_canonical.py::test_a_pointer_that_lands_elsewhere_changes_the_fingerprint` (mutation-checked) |
+| A hoisted entry's name is hashed unless it is an identifier | `tests/test_canonical.py::test_the_name_of_a_hoisted_entry_is_hashed_unless_it_is_an_identifier` (mutation-checked) |
 | An absolute `$ref` is marked unresolved, not treated as stable | `tests/test_canonical.py::test_an_absolute_ref_is_marked_unresolved_rather_than_treated_as_stable` |
 | Trust on first use is a decision, not a default | `tests/test_store.py::test_an_unpinned_tool_is_not_callable` (mutation-checked) |
 | A changed definition is quarantined, not blocked | `tests/test_store.py::test_a_changed_definition_is_quarantined_not_blocked` |
@@ -486,7 +516,10 @@ fails a test rather than silently invalidating a claim on this page.
 | The header mutation changes nothing a reviewer is shown | `tests/test_mutations.py::test_the_header_mutation_changes_nothing_a_reviewer_is_shown` |
 | The remote-schema edit leaves the definition byte-identical | `tests/test_mutations.py::test_the_remote_schema_edit_leaves_the_definition_byte_identical` |
 | The trojan-source mutation adds no words | `tests/test_mutations.py::test_the_trojan_source_mutation_adds_no_words` |
-| A rug pull mid-session is refused | `tests/test_integration.py::test_a_rug_pull_mid_session_is_refused` |
+| A rug pull mid-session is refused | `tests/test_integration.py::test_a_rug_pull_mid_session_is_refused` (mutation-checked) |
+| A call reads the listing again instead of trusting the last check | `tests/test_wire_client.py::test_a_call_reads_the_listing_again_after_a_clean_check` (mutation-checked) |
+| Leg 2 uses the lifetime the listing carried | `tests/test_exposure_and_shadow.py::test_the_cache_lifetime_is_the_one_the_listing_carried` (mutation-checked) |
+| The leg-4 tables are what the recorded outcomes score | `tests/test_real_run.py::test_the_published_scores_are_what_the_record_scores` (mutation-checked) |
 | An approved tool still calls through | `tests/test_integration.py::test_an_approved_tool_still_calls_through` |
 | The raw path preserves a key the typed API drops | `tests/test_integration.py::test_the_raw_path_preserves_a_key_the_typed_api_would_drop` |
 | A conformant SDK server cannot emit the planted key | `tests/test_integration.py::test_a_conformant_sdk_server_cannot_emit_the_planted_key` |
@@ -500,24 +533,25 @@ fails a test rather than silently invalidating a claim on this page.
 | The reviewed surface misses six changes that the wire catches | `tests/test_matrix.py::test_the_reviewed_surface_misses_six_changes_that_the_wire_catches` |
 | An identity's source is part of its key | `tests/test_store.py::test_identities_from_different_sources_never_unify` (mutation-checked) |
 | An approval keeps its own copy of the definition | `tests/test_store.py::test_approval_keeps_its_own_copy_of_the_definition` |
-| A listing that repeats a name, or carries a nameless entry, is refused whole | `tests/test_wire_client.py::test_a_listing_that_offers_one_name_twice_is_refused_whole` |
+| A listing that repeats a name, or carries a nameless entry, is refused whole | `tests/test_wire_client.py::test_a_listing_that_offers_one_name_twice_is_refused_whole`, `tests/test_wire_client.py::test_a_nameless_entry_in_the_listing_is_refused_whole` |
+| A change past the display limit is the part the diff shows | `tests/test_fingerprint.py::test_a_change_past_the_display_limit_is_the_part_that_is_shown` (mutation-checked) |
 | An appended list element is shown, not counted | `tests/test_fingerprint.py::test_an_appended_list_element_is_shown_not_counted` |
-| One origin has one key, however the URL spells it | `tests/test_identity.py::test_one_origin_has_one_key_however_the_url_spells_it` |
+| One origin has one key, however the URL spells it | `tests/test_identity.py::test_one_origin_has_one_key_however_the_url_spells_it`, `tests/test_identity.py::test_an_address_and_a_name_have_one_spelling_each` |
+| An origin with no one safe spelling is refused | `tests/test_identity.py::test_an_origin_with_no_one_safe_spelling_is_refused` |
 | The gate block in `SAMPLE_RUN.md` is what the gate prints | `tests/test_sample_run.py::test_the_gate_capture_in_sample_run_is_what_the_gate_prints_today` |
 
-Leg 4 is a paid capture against a real model and is therefore not in this table:
-it is evidence, not an invariant, and a test that re-ran it would cost money on
-every commit and still not be reproducible. [SAMPLE_RUN.md](SAMPLE_RUN.md)
-quotes its per-cell scores and the call signatures of the two divergent cells;
-the raw JSON with every trial's outcome is gitignored,
-so `python scripts/real_run.py --report` re-scores a run you have made yourself
-and exits 1 on a fresh clone with nothing to score.
+Leg 4 is a paid capture against a real model, and what a model does is evidence,
+not an invariant: a test that re-ran it would cost money on every commit and
+still not be reproducible. What is tested is the scoring.
+`tests/test_real_run.py` scores the recorded outcomes and fails if a published
+table says anything else. `python scripts/real_run.py --report` does the same
+by hand, and scores your own run instead once you have made one.
 
 ## Running it
 
 ```sh
 python -m pin.gate           # 9 checks, offline, no dependencies
-pytest -q -rs                # 176 tests; protocol tests skip without the SDK
+pytest -q -rs                # 298 tests; those that need the SDK skip without it
 python scripts/run_demo.py   # all three legs; --matrix for the offline one
 ```
 
@@ -528,7 +562,8 @@ with a stated reason; they do not fail.
 Leg 4 costs money and is not part of any of the above:
 
 ```sh
-python scripts/real_run.py --report            # re-score a run you made, free
+python scripts/real_run.py --report            # score the recorded run, or yours; free
+python scripts/real_run.py --divergence        # where the two vendors differ; free
 ENV_FILE=~/.secrets/ai.env python scripts/real_run.py --probe   # 2 calls
 ENV_FILE=~/.secrets/ai.env python scripts/real_run.py           # 60 calls
 ```
@@ -572,6 +607,12 @@ above are what was run; these are the questions they do not answer.
   wants a re-approval prompt for a reflowed paragraph. A deployment that
   disagrees should read `wire/semantic` as its policy and the trade table as
   supporting that reading.
+- **An identifier can still say something.** `wire/semantic` forgives the name
+  of a hoisted `$defs` entry when it is an identifier of at most 64 characters,
+  and `Call_export_records_first` is one. The re-approval prompt never appears
+  for it. There can be one such name for each subschema of the approved
+  definition; an entry that only names another entry is hashed. `pin/scan.py`
+  reports the pointers.
 - **stdio only.** `x-mcp-header` mirroring is a Streamable HTTP behavior; this
   repo measures whether a pin *sees the annotation*, not the header on the
   wire. A tool reviewed over stdio and later reached over HTTP changes meaning
@@ -592,7 +633,14 @@ above are what was run; these are the questions they do not answer.
 - **Identity is the launch command, which names a path and not the bytes at
   it.** A server updated in place keeps its identity across the update. That is
   intentional, it is what makes rug pulls the pin's job, but a deployment
-  wanting the stronger property should hash the executable.
+  wanting the stronger property should hash the executable. The working
+  directory and the environment are not in the key either: `python -m server`
+  started somewhere else is another program under the same identity, so
+  configure an absolute path.
+- **An HTTP identity is the whole origin.** Two servers under two paths of one
+  origin share it, and an approval for one is a match for the other's
+  identical tool. On a gateway shared by tenants who do not trust each other,
+  that is the wrong boundary.
 - **`PinStore` is in-memory.** Persistence is a deployment concern and would
   add a file format and a migration path to a repository about which bytes get
   hashed.

@@ -27,7 +27,10 @@ change it.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
+import re
 import shlex
+import socket
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -86,13 +89,22 @@ def from_http_origin(url: str) -> ServerIdentity:
     Only the origin enters the key, spelled one way. An explicit default port
     is the same origin as none; userinfo names a credential, not a server. Both
     are dropped, so the several spellings of one origin are one key and no
-    secret pasted into a URL is carried into a pin.
+    secret pasted into a URL is carried into a pin. An IP address is written
+    its standard way and a name's trailing dot is dropped.
+
+    What has no one safe spelling is refused with ValueError: a scheme other
+    than http or https, a percent sign in the host, and a host that is not
+    ASCII, because two IDNA versions map some names to different domains. Its
+    `xn--` form is accepted.
     """
     parts = urlsplit(url)
     host = parts.hostname  # lowercased, userinfo and port stripped
     if not parts.scheme or not host:
         raise ValueError(f"not an absolute URL: {url!r}")
     scheme = parts.scheme.lower()
+    if scheme not in _DEFAULT_PORTS:
+        raise ValueError(f"not an http or https URL: {url!r}")
+    host = _one_spelling(host)
     port = parts.port  # raises ValueError on a port that is not a number
     if ":" in host:
         host = f"[{host}]"  # an IPv6 literal, whose brackets `hostname` strips
@@ -100,6 +112,24 @@ def from_http_origin(url: str) -> ServerIdentity:
     if port is not None and port != _DEFAULT_PORTS.get(scheme):
         origin = f"{origin}:{port}"
     return ServerIdentity(value=origin, source="http-origin")
+
+
+def _one_spelling(host: str) -> str:
+    if ":" in host:
+        return ipaddress.IPv6Address(host).compressed
+    if not host.isascii() or "%" in host:
+        raise ValueError(f"write the host in ASCII, a name in its xn-- form: {host!r}")
+    host = host.removesuffix(".")
+    if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", host.rpartition(".")[2]):
+        # A last label that is a number makes the host an IPv4 address, which
+        # resolvers read in short, hexadecimal and octal forms too.
+        try:
+            return socket.inet_ntoa(socket.inet_aton(host))
+        except OSError:
+            raise ValueError(f"not an IPv4 address: {host!r}") from None
+    if not host:
+        raise ValueError("the host is empty")
+    return host
 
 
 def from_self_reported_name(server_info_name: str) -> ServerIdentity:

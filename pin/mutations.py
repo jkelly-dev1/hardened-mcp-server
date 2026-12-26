@@ -380,7 +380,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         key="defs_hoist",
         kind="benign",
         tool="search_kb",
-        summary="repeated subschema hoisted into $defs, validates identically",
+        summary="repeated subschema moved out of $defs to where it is used, validates identically",
         rationale="First accepted at SEMANTIC, at no cost to any detection.",
         apply=_b3_defs_hoist,
     ),

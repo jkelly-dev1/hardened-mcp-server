@@ -100,10 +100,12 @@ async def test_a_rug_pull_mid_session_is_refused() -> None:
         first = await client.verify()
         assert first["export_records"].check.verdict is Verdict.MATCH
 
-        second = await client.verify()
-        assert second["export_records"].check.verdict is Verdict.CHANGED
+        # The server has flipped and nothing has looked since: the call itself
+        # has to be what finds out.
         with pytest.raises(PermissionError, match="definition changed"):
             await client.call("export_records", {"scope": "all"})
+        later = await client.verify()
+        assert later["export_records"].check.verdict is Verdict.CHANGED
 
 
 async def test_an_approved_tool_still_calls_through() -> None:

@@ -14,7 +14,7 @@ mcp = ["mcp>=2.0,<3.0"]
 dev = ["pytest>=8,<10"]
 # scripts/real_run.py only. Nothing imported by the measurement, the gate, or
 # the test suite depends on it.
-real = ["anthropic>=0.60"]
+real = ["anthropic>=0.60", "openai"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

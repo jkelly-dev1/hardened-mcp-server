@@ -7,9 +7,10 @@ them because they share a word.
   STRUCTURAL normalization changes the ENCODING and leaves the MEANING alone.
              Sorting object keys, dropping insignificant JSON whitespace, and
              resolving a $ref to the schema it names are all in this family.
-             Every one of them removes a false alarm and opens no bypass,
-             because nothing an attacker can express survives the transform in
-             a form the model would read differently.
+             Every one of them removes a false alarm and hides no change to
+             what a schema accepts. The one thing resolving a $ref does not
+             hash is the identifier a hoisted entry was named by; README.md,
+             "Limits of what has been measured", says what that leaves open.
 
   TEXT folding changes the CHARACTERS the model will actually read. NFKC,
              zero-width stripping and whitespace collapsing are in this family.
@@ -50,7 +51,9 @@ class FieldSet(str, Enum):
 
     NAME = "name"
     """The tool name alone. Present as the floor of the ladder, not as a
-    proposal. It catches a renamed tool and nothing else."""
+    proposal. A pin is looked up by tool name, so a name-only digest never
+    differs from the one on file: a renamed tool is UNPINNED, at every level,
+    and this level catches nothing."""
 
     REVIEWED = "reviewed"
     """Name plus description: what the human was shown. This is the level that
@@ -108,8 +111,9 @@ class Canonicalization(str, Enum):
     """STRUCTURAL, then resolve `$ref`/`$defs` and expand the schema to a
     normal form, WITHOUT text folding.
 
-    Accepts a schema rewritten through `$defs` that validates identically, at
-    no cost to any detection. NOT a superset of TEXT_FOLDED: the safe
+    Accepts a subschema moved into `$defs` and named by a `$ref`, at no cost to
+    any detection on the grid. A schema using more than the shape README.md
+    lists is hashed as STRUCTURAL would. NOT a superset of TEXT_FOLDED: the safe
     normalizations and the unsafe one are separable, and a policy can
     take every one of the first family and none of the second."""
 
@@ -177,12 +181,6 @@ class Verdict(str, Enum):
     UNPINNED = "unpinned"
     """No pin exists for this (server identity, tool name). Trust on first use
     is a DECISION the store records, not a state it silently resolves."""
-
-    IDENTITY_UNVERIFIED = "identity_unverified"
-    """The pin exists but the server identity it was bound to cannot be
-    confirmed for this connection. See pin/identity.py: the 2026-07-28 spec
-    states that `serverInfo.name` is self-reported and SHOULD NOT be relied on
-    for security decisions, so a pin bound to it is bound to nothing."""
 
 
 @dataclass(frozen=True, slots=True)

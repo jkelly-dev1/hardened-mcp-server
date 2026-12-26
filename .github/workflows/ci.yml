@@ -95,10 +95,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Protocol tests
+      # The whole suite: tests that need the SDK are in more files than the
+      # two protocol ones. Everything is installed here, so a skip is a test
+      # that ran nowhere, and it fails the job.
+      - name: All tests, none skipped
         env:
           PYTHONPATH: ${{ github.workspace }}
-        run: pytest tests/test_integration.py tests/test_exposure_and_shadow.py -v -rs
+        run: |
+          set -o pipefail
+          pytest -q -rs | tee suite.txt
+          if tail -n 1 suite.txt | grep -q skipped; then
+            echo "a test was skipped in the job that installs everything"
+            exit 1
+          fi
 
       - name: Full demo (all three legs)
         env:

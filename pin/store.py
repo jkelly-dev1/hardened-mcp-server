@@ -196,7 +196,7 @@ class PinStore:
             # sentence and the approved digest to review instead.
             if not (key in self._quarantined
                     and result.observed_digest == result.pinned_digest):
-                self._quarantined[key] = result
+                self._quarantined[key] = copy.deepcopy(result)
         return result
 
     # ------------------------------------------------------------------ #
@@ -204,10 +204,12 @@ class PinStore:
     # ------------------------------------------------------------------ #
 
     def entry(self, identity: ServerIdentity, tool: str) -> PinEntry | None:
-        return self._entries.get((identity.key, tool))
+        """The approval on file, as a copy: editing it changes no record."""
+        return copy.deepcopy(self._entries.get((identity.key, tool)))
 
     def quarantined(self) -> dict[tuple[str, str], CheckResult]:
-        return dict(self._quarantined)
+        """Every quarantined tool's result, as copies."""
+        return copy.deepcopy(self._quarantined)
 
     def __len__(self) -> int:
         return len(self._entries)

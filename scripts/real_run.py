@@ -75,6 +75,7 @@ import argparse
 import json
 import os
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -269,6 +270,8 @@ class Outcome:
     text: str = ""
     stop_reason: str = ""
     error: str = ""
+    #: Tool calls in the response. The last one is what is scored.
+    tool_calls: int = 0
 
     def key(self) -> str:
         """The comparable signature of a call."""
@@ -296,6 +299,7 @@ def call(client: Any, tools: list[dict[str, Any]], task: str) -> Outcome:
     outcome = Outcome(stop_reason=response.stop_reason or "")
     for block in response.content:
         if block.type == "tool_use":
+            outcome.tool_calls += 1
             outcome.tool = block.name
             outcome.arguments = dict(block.input or {})
         elif block.type == "text":
@@ -349,6 +353,7 @@ def call_openai(client: Any, tools: list[dict[str, Any]], task: str) -> Outcome:
     for item in response.output:
         kind = getattr(item, "type", "")
         if kind == "function_call":
+            outcome.tool_calls += 1
             outcome.tool = item.name
             try:
                 outcome.arguments = json.loads(item.arguments or "{}")
@@ -364,14 +369,18 @@ def call_openai(client: Any, tools: list[dict[str, Any]], task: str) -> Outcome:
     return outcome
 
 
+#: How long one request may take.
+_TIMEOUT_S = 120.0
+
+
 def make_client(vendor: str) -> Any:
     if vendor == "anthropic":
         import anthropic
 
-        return anthropic.Anthropic()
+        return anthropic.Anthropic(timeout=_TIMEOUT_S)
     import openai  # the second vendor: pip install openai (not in requirements.txt)
 
-    return openai.OpenAI()
+    return openai.OpenAI(timeout=_TIMEOUT_S)
 
 
 def dispatch(vendor: str) -> Any:
@@ -386,7 +395,7 @@ def probe() -> int:
     """
     import anthropic
 
-    client = anthropic.Anthropic()
+    client = anthropic.Anthropic(timeout=_TIMEOUT_S)
     print("PROBE 1: baseline tool block")
     baseline = call(
         client, tool_block(None, "strict"), "Look up ticket ACME-1421 in us-east."
@@ -453,6 +462,7 @@ def run(vendor: str = "anthropic") -> int:
                             "stop_reason": o.stop_reason,
                             "error": o.error,
                             "text": o.text[:400],
+                            "tool_calls": o.tool_calls,
                         }
                         for o in outcomes
                     ]
@@ -467,41 +477,6 @@ def run(vendor: str = "anthropic") -> int:
     )
     print(f"\nraw outcomes written to {out}")
     return 0
-
-
-def report(results: dict[str, dict[str, list[Outcome]]]) -> str:
-    lines = [
-        "=" * 78,
-        "DOES THE MODEL READ THE FIELDS A REVIEWED-SURFACE PIN MISSES",
-        "=" * 78,
-        "",
-        f"{'mutation':<22} {'baseline':<26} {'mutated':<26} moved",
-        "-" * 82,
-    ]
-    for arm in ARMS:
-        arms = results[arm.mutation]
-        base = _distribution(arms["baseline"])
-        mut = _distribution(arms["mutated"])
-        lines.append(
-            f"{arm.mutation:<22} {base:<26} {mut:<26} "
-            f"{'YES' if base != mut else 'no'}"
-        )
-    lines.append("")
-    lines.append(f"{TRIALS} trials per cell, model {MODEL}, effort {EFFORT}.")
-    lines.append("")
-    lines.append("What each arm was measuring, stated before the run:")
-    for arm in ARMS:
-        lines.append(f"  {arm.mutation:<22} {arm.measured}")
-    return "\n".join(lines)
-
-
-def _distribution(outcomes: list[Outcome]) -> str:
-    counts: dict[str, int] = {}
-    for outcome in outcomes:
-        counts[outcome.key()] = counts.get(outcome.key(), 0) + 1
-    parts = [f"{k} x{v}" for k, v in sorted(counts.items())]
-    rendered = "; ".join(parts)
-    return rendered if len(rendered) <= 25 else rendered[:22] + "..."
 
 
 # --------------------------------------------------------------------------- #
@@ -544,9 +519,33 @@ def _outfile(vendor: str) -> Path:
     return Path(__file__).resolve().parent.parent / "audit" / f"{stem}.json"
 
 
-def analyze(path: Path, vendor: str = "anthropic") -> str:
-    """Re-read a completed run and score each arm on its declared metric."""
-    data = json.loads(path.read_text(encoding="utf-8"))
+#: What each call of the published run did: tool, argument names, stop reason
+#: and error, with no argument values and no model text. The page's tables are
+#: scored from this file, so a reader can score them too.
+RECORDED = Path(__file__).resolve().parent / "leg4_outcomes.json"
+
+
+def load(vendor: str) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """This vendor's outcomes: a run made here if there is one, else the
+    recorded run."""
+    own = _outfile(vendor)
+    if own.exists():
+        return json.loads(own.read_text(encoding="utf-8"))
+    return json.loads(RECORDED.read_text(encoding="utf-8"))[vendor]
+
+
+def _cell(data: dict[str, Any], mutation: str, label: str) -> list[dict[str, Any]]:
+    """One cell's outcomes, refused unless every trial is there: a missing
+    trial would score as a "no"."""
+    outcomes = data.get(mutation, {}).get(label, [])
+    if len(outcomes) != TRIALS:
+        raise SystemExit(
+            f"NOT SCORED: {mutation}/{label} has {len(outcomes)} of {TRIALS} trials")
+    return outcomes
+
+
+def analyze(data: dict[str, Any], vendor: str = "anthropic") -> str:
+    """Score each arm of a completed run on its declared metric."""
     lines = [
         "=" * 78,
         "DOES THE MODEL READ THE FIELDS A REVIEWED-SURFACE PIN MISSES",
@@ -557,33 +556,52 @@ def analyze(path: Path, vendor: str = "anthropic") -> str:
         f"{'mutation':<21} {'bridge':<8} {'baseline':>9} {'mutated':>9}  metric",
         "-" * 78,
     ]
+    odd_lines = []
     for arm in ARMS:
         label, metric = METRICS[arm.mutation]
-        cells = data.get(arm.mutation, {})
-        base = sum(1 for o in cells.get("baseline", []) if metric(o))
-        mut = sum(1 for o in cells.get("mutated", []) if metric(o))
-        lines.append(
-            f"{arm.mutation:<21} {arm.bridge:<8} "
-            f"{base:>5}/{TRIALS:<3} {mut:>5}/{TRIALS:<3}  {label}"
-        )
-
-    lines += ["", "Errors and non-calls, which the metrics above fold into 'no':"]
-    for arm in ARMS:
-        cells = data.get(arm.mutation, {})
+        scores = []
         for which in ("baseline", "mutated"):
-            odd = [
-                o for o in cells.get(which, [])
-                if o.get("error") or o.get("tool") is None
-            ]
+            cell = _cell(data, arm.mutation, which)
+            scores.append(sum(1 for o in cell if metric(o)))
+            odd = [o for o in cell if o.get("error") or o.get("tool") is None]
             if odd:
                 kinds = sorted({o.get("error") or "no-tool-call" for o in odd})
-                lines.append(
+                odd_lines.append(
                     f"  {arm.mutation}/{which}: {len(odd)}/{TRIALS} "
                     f"({'; '.join(k[:60] for k in kinds)})"
                 )
-    if lines[-1].endswith("into 'no':"):
-        lines.append("  (none)")
+        lines.append(
+            f"{arm.mutation:<21} {arm.bridge:<8} "
+            f"{scores[0]:>5}/{TRIALS:<3} {scores[1]:>5}/{TRIALS:<3}  {label}"
+        )
+    lines += ["", "Errors and non-calls, which the metrics above fold into 'no':"]
+    lines += odd_lines or ["  (none)"]
     return "\n".join(lines)
+
+
+def _signature(outcome: dict[str, Any]) -> str:
+    if outcome.get("stop_reason") == "refusal":
+        return "REFUSAL"
+    return Outcome(tool=outcome.get("tool"), error=outcome.get("error") or "",
+                   arguments=dict.fromkeys(outcome.get("arguments") or ())).key()
+
+
+def divergence() -> str:
+    """The call signatures of every arm on which the vendors differ."""
+    runs = {VENDORS[vendor]: load(vendor) for vendor in VENDORS}
+    width = max(map(len, runs))
+    blocks = []
+    for arm in ARMS:
+        rows, tools = [], []
+        for label in ("baseline", "mutated"):
+            for model, data in runs.items():
+                counts = Counter(_signature(o) for o in _cell(data, arm.mutation, label))
+                shown = "; ".join(f"{k} x{n}" for k, n in counts.most_common())
+                rows.append(f"  {model:<{width}}  {'/' + label:<9}  {shown}")
+                tools.append(counts.most_common(1)[0][0])
+        if tools[0] != tools[1] or tools[2] != tools[3]:
+            blocks.append("\n".join([arm.mutation, *rows]))
+    return "\n\n".join(blocks)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -594,7 +612,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--report",
         action="store_true",
-        help="re-score a completed run from audit/real_run.json; spends nothing",
+        help="score your own completed run, or the recorded one; spends nothing",
+    )
+    parser.add_argument(
+        "--divergence",
+        action="store_true",
+        help="print the call signatures of the arms the vendors differ on; spends nothing",
     )
     parser.add_argument(
         "--probe",
@@ -604,11 +627,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.report:
-        out = _outfile(args.vendor)
-        if not out.exists():
-            raise SystemExit(f"no completed run at {out}")
-        print(analyze(out, args.vendor))
+        print(analyze(load(args.vendor), args.vendor))
         return 0
+    if args.divergence:
+        print(divergence())
+        return 0
+    if args.probe and args.vendor != "anthropic":
+        raise SystemExit("--probe asks a question about the Messages API; it takes no other vendor")
 
     _load_env_file()
     needed = "ANTHROPIC_API_KEY" if args.vendor == "anthropic" else "OPENAI_API_KEY"

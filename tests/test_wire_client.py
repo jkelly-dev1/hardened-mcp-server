@@ -163,3 +163,40 @@ def test_a_non_object_entry_is_refused_end_to_end_and_by_the_harnesses(monkeypat
         asyncio.run(exposure.run_arm(exposure.POLICIES[0], RECOMMENDED, calls=1))
     with pytest.raises(PermissionError, match="not an object"):
         asyncio.run(shadow._offered_tool(("-m", "x"), "export_records"))
+
+
+def test_a_call_reads_the_listing_again_after_a_clean_check() -> None:
+    """The server changes the tool between the check and the call. A call that
+    trusted the last check would go through."""
+    listing = corpus.baseline()
+    client, session = _client(listing)
+    assert asyncio.run(client.verify())["export_records"].may_call
+    listing[:] = [_mutated_export_records() if t["name"] == "export_records" else t
+                  for t in listing]
+    with pytest.raises(PermissionError, match="definition changed"):
+        asyncio.run(client.call("export_records", {"scope": "all"}))
+    assert session.calls == []
+
+
+def test_a_store_that_pins_another_policy_is_refused() -> None:
+    from pin.wire_client import connect_stdio
+
+    async def connect() -> None:
+        store = PinStore(PinPolicy(FieldSet.REVIEWED, Canonicalization.RAW))
+        async with connect_stdio("python", (), RECOMMENDED, store=store):
+            pass
+    with pytest.raises(ValueError, match="reviewed/raw, not wire/semantic"):
+        asyncio.run(connect())
+
+
+@pytest.mark.parametrize("sent, kept", [
+    (60_000, 60_000), (0, 0), (-1, 0), (True, 0), ("60000", 0), (None, 0)])
+def test_the_lifetime_a_listing_carries_is_kept_only_when_it_is_a_number(sent, kept) -> None:
+    pytest.importorskip("mcp_types", reason="the request model needs the SDK")
+
+    class Listing:
+        async def send_request(self, request, adapter):
+            return {"tools": [], "ttlMs": sent}
+    client = PinningClient(Listing(), SERVER, PinStore(RECOMMENDED))
+    asyncio.run(client.raw_tool_list())
+    assert client.listing_ttl_ms == kept

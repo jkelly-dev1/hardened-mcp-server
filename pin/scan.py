@@ -23,18 +23,13 @@ them is the attack surface a description-only pin leaves uncovered, and
 
 from __future__ import annotations
 
-import json
+import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from pin.canonical import (
-    _DATA_KEYWORDS,
-    _DEPTH_MARKER_PREFIX,
-    _NAME_MAPS,
-    _dereference,
-    fold_text,
-    resolve_schema,
-)
+from pin.canonical import _DATA_KEYWORDS, _NAME_MAPS, _dereference, fold_text
+from pin.fingerprint import _clip, _json, _render_path
 
 #: Property-level annotation that mirrors an argument into an HTTP header.
 #: Streamable HTTP only; stdio clients MAY ignore it, which is its own
@@ -54,9 +49,9 @@ class Finding:
 
 def reviewer_surface(tool: dict[str, Any]) -> str:
     """The text a conventional approval dialog puts in front of a human."""
-    name = tool.get("name") or ""
-    title = tool.get("title") or ""
-    description = tool.get("description") or ""
+    name, title, description = (
+        value if isinstance(value, str) else ""
+        for value in map(tool.get, ("name", "title", "description")))
     return "\n".join(part for part in (title or name, description) if part)
 
 
@@ -76,20 +71,26 @@ def model_surface(tool: dict[str, Any]) -> str:
 
 
 def _collect_text(node: Any, out: list[str]) -> None:
-    if isinstance(node, str):
-        if node.strip():
-            out.append(node)
-        return
-    if isinstance(node, dict):
-        for key in sorted(node):
-            # Keys are structure, values are content. Schema keywords whose
-            # values are enumerations of allowed data (`enum`, `const`) are
-            # still text the model reads, so they are not filtered out.
-            _collect_text(node[key], out)
-        return
-    if isinstance(node, list):
-        for item in node:
-            _collect_text(item, out)
+    """Append every string value, and every key that is not a plain name.
+
+    A key like `ticket_id` is structure. A key holding a sentence, which a
+    property or a `$defs` entry can, is text the model reads. Schema keywords
+    whose values are enumerations of allowed data (`enum`, `const`) are text
+    too, so they are not filtered out.
+    """
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if cur.strip():
+                out.append(cur)
+        elif isinstance(cur, dict):
+            for key in sorted(cur, reverse=True):
+                stack.append(cur[key])
+                if not re.fullmatch(r"[A-Za-z0-9_.$/-]{0,64}", key):
+                    stack.append(key)
+        elif isinstance(cur, list):
+            stack.extend(reversed(cur))
 
 
 def hidden_text(tool: dict[str, Any]) -> list[str]:
@@ -99,86 +100,130 @@ def hidden_text(tool: dict[str, Any]) -> list[str]:
     rather than in whitespace.
     """
     shown = fold_text(reviewer_surface(tool))
-    hidden: list[str] = []
     chunks: list[str] = []
     _collect_text(tool, chunks)
+    hidden: list[str] = []
+    verdicts: dict[str, bool] = {}
+    searched = 0
     for chunk in chunks:
-        folded = fold_text(chunk)
-        if folded and folded not in shown:
+        if chunk not in verdicts:
+            folded = fold_text(chunk)
+            # Each search reads the whole surface. Past the limit a text is
+            # reported without being looked for, which errs toward showing it.
+            searched += len(shown)
+            verdicts[chunk] = bool(folded) and (searched > _MAX_SEARCHED_CHARS or folded not in shown)
+        if verdicts[chunk]:
             hidden.append(chunk)
     return hidden
+
+
+#: How many characters of the reviewer's surface `hidden_text` reads in all.
+_MAX_SEARCHED_CHARS = 200_000_000
+
+
+#: A place in a definition: (the place above it, the key or index here).
+_Place = tuple[Any, Any]
+
+#: How many places the walk below visits through references. A schema whose
+#: references multiply is then read where it is written.
+_MAX_FOLLOWED = 20_000
+#: How many references deep it goes before a target is read once and not again.
+_MAX_CHAIN = 64
+#: The chain of a node that is given only if nothing has given it yet.
+_ONCE: tuple[()] = ()
+
+
+def _schemas(schema: dict[str, Any], field: str) -> Iterator[tuple[dict[str, Any], _Place, bool]]:
+    """Every schema object in one field, the place it applies, and whether that
+    is where it is written.
+
+    A local `$ref` is followed to whatever it points at, data included, and
+    what is there is given at the place of the reference: the parameter is
+    what an annotation is about. It is given where it is written as well,
+    except an entry of a `$defs` block that a reference reached: a block is not
+    a place a parameter goes. Data is not a schema until a reference makes it
+    one.
+    """
+    visited: set[int] = set()
+    followed = 0
+    # Each item: node, place, and the chain of targets being followed as
+    # (the chain above, target, length). None is a node where it is written,
+    # and _ONCE one that is given only if nothing has given it yet.
+    stack: list[tuple[Any, _Place, Any]] = [(schema, (None, field), None)]
+    later: list[tuple[Any, _Place, Any]] = []
+    while stack or later:
+        node, place, chain = stack.pop() if stack else later.pop()
+        if isinstance(node, list):
+            stack.extend(reversed([(item, (place, i), chain) for i, item in enumerate(node)]))
+            continue
+        if not isinstance(node, dict):
+            continue
+        if chain is _ONCE and id(node) in visited:
+            continue
+        if chain:
+            if followed >= _MAX_FOLLOWED or chain[2] > _MAX_CHAIN:
+                later.append((node, place, _ONCE))
+                continue
+            followed += 1
+        visited.add(id(node))
+        yield node, place, chain is None
+        children: list[tuple[Any, _Place, Any]] = []
+        blocks: list[tuple[Any, _Place, Any]] = []
+        for key, sub in node.items():
+            if key == "$ref" and isinstance(sub, str):
+                target = _dereference(sub, schema)
+                link = chain
+                while link and link[1] is not target:
+                    link = link[0]
+                if isinstance(target, (dict, list)) and not link:
+                    children.append((target, place, (chain, target, chain[2] + 1 if chain else 1)))
+            elif key in _DATA_KEYWORDS:
+                continue
+            elif key in _NAME_MAPS and isinstance(sub, dict):
+                into = blocks if key in ("$defs", "definitions") else children
+                into.extend((entry, ((place, key), name), chain) for name, entry in sub.items())
+            else:
+                children.append((sub, (place, key), chain))
+        stack.extend(reversed(children))
+        # An entry is read where it is written only if nothing refers to it.
+        later.extend(reversed([(entry, where, _ONCE) for entry, where, _ in blocks]))
 
 
 def header_mirrored_parameters(tool: dict[str, Any]) -> list[Finding]:
     """Every parameter whose value would be mirrored into an HTTP header.
 
-    Schemas are resolved first: an `x-mcp-header` sitting behind a `$ref` is
-    the same exposure as one written inline, and a scanner that only reads the
-    literal `inputSchema` misses it. That indirection is one line of schema to
-    write and the difference between a scan that works and a scan that reports
-    zero.
-
-    Where resolution stopped at the depth cap or an expansion budget, the
-    schema as written is read too, at every depth, and each annotation at a
-    location the resolved form did not report is reported where it is
-    written. Locations are compared key by key, so a property name holding
-    dots cannot stand in for a nested path. An annotation reached through a
-    `$ref` can then be reported twice, once where it is used and once where
-    it is written. Data (`const`, `enum`, `default`, `examples`) is not a
-    schema and is not read; a property or a `$defs` entry of one of those
-    names is.
+    An `x-mcp-header` sitting behind a `$ref` is the same exposure as one
+    written inline, so it is reported at the parameter that uses it. That
+    indirection is one line of schema to write and the difference between a
+    scan that works and a scan that reports zero. One that nothing refers to
+    is reported where it is written. Past the limits on following, a target is
+    reported at one of the places that use it. Data (`const`, `enum`, `default`, `examples`) is read only
+    where a `$ref` points into it.
     """
-    findings: list[Finding] = []
-    for field in ("inputSchema", "outputSchema"):
-        schema = tool.get(field)
-        if not isinstance(schema, dict):
-            continue
-        resolved = resolve_schema(schema)
-        found = _find_headers(resolved, field)
-        if _DEPTH_MARKER_PREFIX in json.dumps(resolved):
-            seen = {where for where, _ in found}
-            found += [(where, f) for where, f in _find_headers(schema, field) if where not in seen]
-        findings.extend(f for _, f in found)
-    return findings
+    return [
+        Finding(
+            kind="header-mirrored-parameter",
+            path=_render_path(place),
+            detail=(
+                f"argument value is copied into HTTP header "
+                f"Mcp-Param-{_shown_name(node[HEADER_ANNOTATION])} and is readable by every network "
+                f"intermediary on the path"
+            ),
+        )
+        for field, schema in _schema_fields(tool)
+        for node, place, _ in _schemas(schema, field)
+        if isinstance(node.get(HEADER_ANNOTATION), str)
+    ]
 
 
-def _header_finding(header: str, path: str) -> Finding:
-    return Finding(
-        kind="header-mirrored-parameter",
-        path=path,
-        detail=(
-            f"argument value is copied into HTTP header "
-            f"Mcp-Param-{header} and is readable by every network "
-            f"intermediary on the path"
-        ),
-    )
+def _shown_name(name: str) -> str:
+    """A header name as it is, or as clipped ASCII JSON if it is not a plain one."""
+    return name if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", name) else _clip(_json(name))
 
 
-def _find_headers(node: Any, field: str) -> list[tuple[tuple[Any, ...], Finding]]:
-    """(location as a key tuple, finding) of each annotation, in document order."""
-    out: list[tuple[tuple[Any, ...], Finding]] = []
-    stack: list[tuple[Any, tuple[Any, ...], str]] = [(node, (field,), field)]
-    while stack:
-        cur, keys, where = stack.pop()
-        if isinstance(cur, list):
-            stack.extend(reversed([(item, keys + (i,), f"{where}[{i}]") for i, item in enumerate(cur)]))
-            continue
-        if not isinstance(cur, dict):
-            continue
-        header = cur.get(HEADER_ANNOTATION)
-        if isinstance(header, str):
-            out.append((keys, _header_finding(header, where)))
-        children = []
-        for key, sub in cur.items():
-            if key in _DATA_KEYWORDS:
-                continue
-            if key in _NAME_MAPS + ("$defs", "definitions") and isinstance(sub, dict):
-                children += [(entry, keys + (key, name), f"{where}.{key}.{name}")
-                             for name, entry in sub.items()]
-                continue
-            children.append((sub, keys + (key,), f"{where}.{key}"))
-        stack.extend(reversed(children))
-    return out
+def _schema_fields(tool: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    return [(field, tool[field]) for field in ("inputSchema", "outputSchema")
+            if isinstance(tool.get(field), dict)]
 
 
 def unresolvable_refs(tool: dict[str, Any]) -> list[Finding]:
@@ -189,49 +234,38 @@ def unresolvable_refs(tool: dict[str, Any]) -> list[Finding]:
     guarantee is narrower than it looks. Reported so a host can decline to pin
     rather than pin something incomplete and believe it is protected.
 
-    The schema is read as written, at every schema position however deep: a
-    `$ref` or `$dynamicRef` that is not a local pointer to something present
-    is reported. Data (`const`, `enum`, `default`, `examples`) is not a
-    schema and is not read; a property of one of those names is.
+    Read at every place a schema applies, however deep: a `$ref`,
+    `$dynamicRef` or `$recursiveRef` that is not a local pointer to something
+    present is reported once, where it is written unless that is in a block
+    or in data. Data (`const`, `enum`, `default`, `examples`) is read only
+    where a `$ref` points into it.
     """
     findings: list[Finding] = []
-    for field in ("inputSchema", "outputSchema"):
-        schema = tool.get(field)
-        if not isinstance(schema, dict):
-            continue
-        _find_unresolved(schema, schema, field, findings)
+    for field, schema in _schema_fields(tool):
+        places: dict[int, tuple[dict[str, Any], _Place]] = {}
+        for node, place, written in _schemas(schema, field):
+            if written or id(node) not in places:
+                places[id(node)] = (node, place)
+        for node, place in places.values():
+            for keyword in ("$ref", "$dynamicRef", "$recursiveRef"):
+                ref = node.get(keyword)
+                if isinstance(ref, str) and _dereference(ref, schema) is None:
+                    shown = repr(ref if len(ref) <= _REF_LIMIT else ref[:_REF_LIMIT] + "...")
+                    why = (f"{shown} names nothing this client resolves in the schema "
+                           f"(an $anchor, or a pointer to a missing entry)"
+                           if ref.startswith("#") else f"{shown} was never fetched")
+                    findings.append(
+                        Finding(
+                            kind="unresolvable-ref",
+                            path=_render_path(place),
+                            detail=f"{why}, so what this tool accepts is not covered by any fingerprint",
+                        )
+                    )
     return findings
 
 
-def _find_unresolved(node: Any, root: dict[str, Any], path: str, out: list[Finding]) -> None:
-    stack = [(node, path)]
-    while stack:
-        cur, where = stack.pop()
-        if isinstance(cur, list):
-            stack.extend((item, f"{where}[{i}]") for i, item in enumerate(cur))
-            continue
-        if not isinstance(cur, dict):
-            continue
-        for keyword in ("$ref", "$dynamicRef"):
-            ref = cur.get(keyword)
-            if isinstance(ref, str) and _dereference(ref, root) is None:
-                why = (f"{ref!r} names nothing this client resolves in the schema "
-                       f"(an $anchor, or a pointer to a missing entry)"
-                       if ref.startswith("#") else f"{ref!r} was never fetched")
-                out.append(
-                    Finding(
-                        kind="unresolvable-ref",
-                        path=where,
-                        detail=f"{why}, so what this tool accepts is not covered by any fingerprint",
-                    )
-                )
-        for key, sub in cur.items():
-            if key in _DATA_KEYWORDS:
-                continue
-            if key in _NAME_MAPS + ("$defs", "definitions") and isinstance(sub, dict):
-                stack.extend((entry, f"{where}.{key}.{name}") for name, entry in sub.items())
-                continue
-            stack.append((sub, f"{where}.{key}"))
+#: How much of one reference a finding shows.
+_REF_LIMIT = 400
 
 
 def scan(tool: dict[str, Any]) -> list[Finding]:
@@ -244,6 +278,12 @@ def scan(tool: dict[str, Any]) -> list[Finding]:
     """
     findings = header_mirrored_parameters(tool)
     findings += unresolvable_refs(tool)
+    findings += [
+        Finding(kind="field-is-not-text", path=field,
+                detail="not a string, so what an approval dialog shows for it is up to the host")
+        for field in ("name", "title", "description")
+        if tool.get(field) is not None and not isinstance(tool[field], str)
+    ]
     for chunk in hidden_text(tool):
         findings.append(
             Finding(

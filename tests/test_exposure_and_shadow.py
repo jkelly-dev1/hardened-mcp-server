@@ -206,3 +206,28 @@ async def test_the_name_bound_arm_reads_the_name_off_the_wire() -> None:
     results = {r.binding: r for r in await shadow.run(rogue_name="someone-else")}
     assert results["self-reported name"].rogue_verdict is Verdict.UNPINNED
     assert results["self-reported name"].trusted_verdict is Verdict.MATCH
+
+
+async def test_the_cache_lifetime_is_the_one_the_listing_carried(monkeypatch) -> None:
+    """The harness launches a server with one lifetime and the listing says
+    another. The listing decides, or the table reports the harness's own
+    argument back to it."""
+    from contextlib import asynccontextmanager
+
+    from pin import corpus, exposure
+    from pin.identity import from_stdio_command
+    from pin.wire_client import PinningClient
+
+    class OneMinute:
+        async def send_request(self, request, adapter):
+            return {"tools": corpus.baseline(), "ttlMs": 60_000}
+
+    @asynccontextmanager
+    async def fake_connect(command, args, policy, *, store):
+        yield PinningClient(OneMinute(), from_stdio_command(command, args), store)
+
+    monkeypatch.setattr("pin.wire_client.connect_stdio", fake_connect)
+    honor = next(p for p in exposure.POLICIES if p.key == "honor-server")
+    result = await exposure.run_arm(honor, RECOMMENDED, server_ttl_ms=300_000)
+    assert result.server_ttl_ms == 60_000
+    assert result.listings == 6

@@ -66,6 +66,9 @@ class PinningClient:
         #: over the wire. Recorded for the measurement that shows why it must
         #: not key a pin; nothing on the pinning path reads it.
         self.reported_name = reported_name
+        #: The `ttlMs` the last listing carried: how long its server says it
+        #: may be reused. 0, never, when it sent no usable number.
+        self.listing_ttl_ms = 0
 
     # ------------------------------------------------------------------ #
 
@@ -91,6 +94,9 @@ class PinningClient:
             raise PermissionError(
                 "listing refused: tools/list is paginated, and only a "
                 "complete listing can be verified")
+        ttl = payload.get("ttlMs")
+        usable = isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0
+        self.listing_ttl_ms = ttl if usable else 0
         tools = payload.get("tools")
         # Returned as sent. Dropping an entry that is not an object here would
         # hide it from the refusal below, which rejects the whole listing.
@@ -204,6 +210,9 @@ async def connect_stdio(
     citations for why the alternative, keying pins by `serverInfo.name`, is
     keying them by a value the specification says not to rely on.
     """
+    if store is not None and store.policy != policy:
+        raise ValueError(f"the store pins {store.policy.label}, not {policy.label}")
+
     from mcp.client import Client
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
